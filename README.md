@@ -1,326 +1,305 @@
-# Sales Analytics Platform
+# sales-analytics-platform
 
-Pipeline de dados de vendas de e-commerce cobrindo o fluxo completo:
-**SQL (consultas e stored procedures) → automação em Python →
-FastAPI → integração API cotação → resposta JSON consolidada.**
+[![CI](https://github.com/CaiqueMilhomem/sales-analytics-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/CaiqueMilhomem/sales-analytics-platform/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## Visão geral
+End-to-end e-commerce sales analytics: **SQL → Python → FastAPI**. Business rules live in
+PostgreSQL stored functions. Python turns them into scheduled CSV/JSON reports, and a FastAPI
+service exposes the same metrics over HTTP, with live currency conversion. An idempotent
+staging → model **reconciliation** ingests external loads without duplicating anything.
 
-Uma loja virtual precisa, rotineiramente, de métricas de vendas: faturamento
-por período, produtos mais vendidos, ticket médio por cliente, ranking de
-categorias -- e, às vezes, esses números convertidos para outra moeda. Este
-projeto resolve isso de ponta a ponta:
+```bash
+docker compose up -d --build
+docker compose exec api sales-report --period last-365d
+curl "http://localhost:8000/sales/summary?period=last-365d"   # or open http://localhost:8000/docs
+```
 
-- **PostgreSQL** (Neon/Supabase) guarda os dados e concentra a regra de
-  negócio (o que conta como faturamento) em stored functions, calculada uma
-  única vez no banco.
-- **Python** (`scripts/`) chama essas functions, transforma o resultado com
-  `pandas` e gera relatórios em CSV/JSON, agendáveis via cron.
-- **FastAPI** (`api/`) expõe as mesmas métricas como endpoints HTTP,
-  documentados automaticamente, para que um dashboard não precise acessar o
-  banco diretamente.
-- **API externa** (câmbio, AwesomeAPI) enriquece o resumo de vendas com
-  conversão de moeda em tempo real, com cache e fallback.
-- **Ingestão e conciliação** (`sql/04` a `sql/07`) recebe cargas externas
-  numa tabela de staging e reconcilia com o modelo de vendas por chave
-  natural, de forma idempotente -- carregar a mesma carga duas vezes não
-  duplica nada.
+## Results
 
-## Arquitetura
+Measured on a fresh `docker compose` stack (laptop: Core i5-1135G7, 8 GB RAM, Docker Desktop)
+with [`benchmarks/measure.py`](benchmarks/measure.py). Full output:
+[docs/benchmark_results.md](docs/benchmark_results.md).
+
+| What | Result |
+|---|---|
+| Seeded dataset (deterministic) | 300 customers · 40 products · **4,000 orders** (3,702 completed) · **10,118 order items** |
+| API latency, period of 365 days | p50 **26–40 ms**, p95 **49–87 ms** across the 5 metric routes (200 sequential requests each); health check 1.6 ms |
+| Batch report (`sales-report --period last-365d`) | **0.15 s**, 9 files (4 reports × CSV + JSON, plus the executive summary) |
+| Reconciliation, first load | 2 orders inserted, 1 flagged as error (missing customer name) in 12 ms |
+| Same load again | **0 duplicates**: 2 updated, counts unchanged (idempotent) |
+| Re-run without new rows | 2 skipped, 0 changes |
+| Tests | 33 pytest tests (routes via `TestClient` on a real PostgreSQL, reports, FX cache/fallback, reconciliation), green in CI |
+
+## The problem
+
+An online store needs sales metrics on a routine basis: revenue per period, best-selling
+products, average ticket per customer, category ranking, sometimes converted to another
+currency. It also needs to ingest order extracts from external systems without creating
+duplicates. This project solves both end to end:
+
+- **PostgreSQL** stores the data and owns the business rule (what counts as revenue) in stored
+  functions, computed once, in the database.
+- **Python** (`sales-report`) calls those functions, shapes the results with pandas and writes
+  CSV/JSON reports that can be scheduled with cron.
+- **FastAPI** exposes the same metrics as documented HTTP endpoints, so a dashboard never needs
+  direct database access.
+- **External API** (AwesomeAPI exchange rates) enriches the sales summary with currency
+  conversion, with an in-memory cache and a stale-value fallback.
+- **Ingestion and reconciliation** (`sql/04` to `sql/07`) land external loads in a staging table
+  and reconcile them into the model by natural keys, idempotently.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    Cliente["Cliente HTTP\n(curl / navegador / dashboard)"]
+    Client["HTTP client<br/>(curl / browser / dashboard)"]
 
-    subgraph API["api/ (FastAPI)"]
-        Rotas["/vendas/resumo\n/vendas/top-produtos\n/vendas/por-categoria\n/vendas/resumo/cambio\n/clientes/top"]
+    subgraph API["FastAPI (sales_analytics.api)"]
+        Routes["/sales/summary<br/>/sales/top-products<br/>/sales/by-category<br/>/sales/summary/fx<br/>/customers/top"]
     end
 
-    subgraph SCRIPTS["scripts/ (Python)"]
-        Metricas["metricas.py"]
-        Database["database.py"]
-        Cambio["cambio.py"]
-        CLI["gerar_relatorios.py\ndemo_cambio.py (CLI standalone)"]
+    subgraph PY["Python (sales_analytics)"]
+        Metrics["metrics.py"]
+        DB["db.py"]
+        FX["fx.py<br/>(cache + fallback)"]
+        CLI["sales-report / fx-demo<br/>(CLIs)"]
     end
 
-    subgraph DB["PostgreSQL (Neon / Supabase)"]
-        Functions["fn_resumo_vendas_periodo\nfn_top_produtos_faturamento\nfn_faturamento_ticket_medio_cliente\nfn_vendas_categoria_ranking"]
+    subgraph PG["PostgreSQL 16"]
+        Functions["fn_sales_summary<br/>fn_top_products_by_revenue<br/>fn_customer_revenue<br/>fn_category_revenue_ranking"]
+        Recon["stg_orders → fn_reconcile_staging<br/>→ customers / products / orders / order_items"]
     end
 
-    Externa["AwesomeAPI\n(cotação de câmbio)"]
+    External["AwesomeAPI<br/>(exchange rates)"]
 
-    Cliente --> Rotas
-    Rotas --> Metricas
-    Rotas -.-> Cambio
-    CLI --> Metricas
-    CLI -.-> Cambio
-    Metricas --> Database --> Functions
-    Cambio -.-> Externa
+    Client --> Routes
+    Routes --> Metrics
+    Routes -.-> FX
+    CLI --> Metrics
+    CLI -.-> FX
+    Metrics --> DB --> Functions
+    FX -.-> External
 ```
 
-Cada camada só conhece a camada logo abaixo: a API não sabe como o Postgres
-funciona, só chama `metricas.py`; `metricas.py` não sabe nada de HTTP, só
-devolve `DataFrame`; a regra de negócio (o que é uma venda "concluída", como
-calcular ticket médio) mora exclusivamente no banco. Essa separação é o que
-permite reaproveitar `scripts/` tanto pelo CLI quanto pela API sem duplicar
-lógica.
+Each layer only knows the one below it: the API does not know how Postgres works, it calls
+`metrics.py`. `metrics.py` knows nothing about HTTP, it returns DataFrames. The business rule
+(what a "completed" order is, how the average ticket is computed) lives only in the database.
+That separation lets the CLI and the API share the same code without duplicating logic.
 
-## Estrutura de pastas
+## Quick start
 
-```
-sales-analytics-platform/
-├── sql/                    # DDL, seed, stored functions e ingestão (Etapas 1 e 6)
-│   ├── 01_ddl.sql
-│   ├── 02_dml_seed.sql
-│   ├── 03_stored_procedures.sql
-│   ├── 04_chaves_naturais.sql   # chaves de negócio (sku/cpf/numero_pedido/numero_linha)
-│   ├── 05_staging.sql           # tabela de landing para cargas externas
-│   ├── 06_conciliacao.sql       # stored function de conciliação (upsert idempotente)
-│   └── 07_staging_exemplo.sql   # carga de exemplo para testar a conciliação
-├── scripts/                # Automação em Python (Etapas 2 e 4)
-│   ├── database.py          # conexão com o Postgres
-│   ├── metricas.py          # wrappers das stored functions -> DataFrame
-│   ├── periodo.py           # validação do parâmetro de período (CLI + API)
-│   ├── cambio.py            # integração com API de câmbio (cache + fallback)
-│   ├── gerar_relatorios.py  # CLI: gera relatórios em CSV/JSON
-│   ├── demo_cambio.py       # CLI: demonstra a integração de câmbio isolada
-│   └── README.md
-├── api/                     # API HTTP com FastAPI (Etapas 3 e 4)
-│   ├── main.py               # app, CORS, handlers de erro, health check
-│   ├── data_access.py        # ponte para scripts/
-│   ├── dependencies.py       # validação de periodo/moeda (Depends)
-│   ├── schemas.py            # modelos Pydantic das respostas
-│   ├── routers/
-│   │   ├── vendas.py
-│   │   └── clientes.py
-│   └── README.md
-├── data/                    # Relatórios gerados (data/relatorios/, ignorado no git)
-├── docs/
-│   ├── estudo-completo.docx  # material de estudo completo do projeto
-│   └── gerar_estudo.py       # gera o .docx acima a partir do código-fonte
-├── requirements.txt
-├── .env.example
-└── README.md                # este arquivo
-```
-
-## Requisitos
-
-- Python 3.11 ou superior.
-- Uma conta gratuita no [Neon](https://neon.tech) ou [Supabase](https://supabase.com)
-  (Postgres na nuvem -- não é necessário instalar Docker nem Postgres local).
-- Não é necessário privilégio de administrador na máquina: tudo roda dentro
-  de um ambiente virtual (`venv`) do próprio Python.
-
-## Como executar do zero
-
-### 1. Criar o banco de dados (Neon ou Supabase)
-
-1. Crie uma conta e um novo projeto gratuito em [neon.tech](https://neon.tech)
-   ou [supabase.com](https://supabase.com).
-2. Abra o **SQL Editor** do navegador do serviço escolhido.
-3. Cole e execute, **nesta ordem**, o conteúdo de cada arquivo:
-   1. `sql/01_ddl.sql` -- cria as 4 tabelas (`clientes`, `produtos`, `vendas`, `itens_venda`).
-   2. `sql/02_dml_seed.sql` -- popula ~300 clientes, 40 produtos, 4000 vendas e seus itens.
-   3. `sql/03_stored_procedures.sql` -- cria as 4 stored functions de métricas.
-   4. `sql/04_chaves_naturais.sql` -- adiciona sku/cpf/numero_pedido/numero_linha.
-   5. `sql/05_staging.sql` -- cria a tabela de landing para cargas externas.
-   6. `sql/06_conciliacao.sql` -- cria a stored function de conciliação.
-4. Copie a connection string do painel do serviço (formato
-   `postgresql://usuario:senha@host/banco?sslmode=require`).
-
-Detalhes e queries de teste de cada function: `sql/03_stored_procedures.sql`.
-Ingestão de cargas externas (staging + conciliação): ver seção
-[Ingestão e conciliação de dados](#ingestão-e-conciliação-de-dados-etapa-6)
-abaixo.
-
-### 2. Configurar o ambiente
+Requirements: **Docker** (Docker Desktop on Windows/macOS). Nothing else.
 
 ```bash
-# a partir da raiz do projeto
-cp .env.example .env
-# edite .env e preencha DATABASE_URL com a connection string copiada acima
-
-python -m venv .venv
-
-# Windows (PowerShell)
-.venv\Scripts\Activate.ps1
-# Linux/Mac
-# source .venv/bin/activate
-
-pip install -r requirements.txt
+docker compose up -d --build
 ```
 
-Se a criação do `venv` for bloqueada pela política da máquina, use
-`pip install --user -r requirements.txt` no lugar do bloco acima -- instala
-os pacotes só para o seu usuário, sem precisar de privilégio de administrador
-nem tocar na instalação global do Python.
-
-### 3. Rodar os scripts de automação (Etapas 2 e 4)
+- `db`: PostgreSQL 16. On first start it applies `sql/01` to `sql/06` (schema, deterministic
+  seed, metric functions, natural keys, staging table, reconciliation function). Published on
+  host port **5433**, so it does not clash with another local Postgres.
+- `api`: FastAPI on **http://localhost:8000**. Interactive docs (Swagger) are at
+  **http://localhost:8000/docs**.
 
 ```bash
-cd scripts
-
-# gera relatorios de vendas em CSV/JSON (ver scripts/README.md para todos os argumentos)
-python gerar_relatorios.py --periodo ultimos-30d --formato ambos
-
-# demonstra a integracao com a API de cambio, fora do contexto HTTP
-python demo_cambio.py --periodo ultimos-30d --moeda USD
+docker compose exec api sales-report --period last-365d    # reports -> ./data/reports
+docker compose exec api fx-demo --period last-30d --currency EUR
+docker compose run --rm api pytest                           # tests
+docker compose down -v                                       # stop and delete the database
 ```
 
-Os relatórios são salvos em `data/relatorios/`.
+The seed uses `setseed()`, so every fresh database has the same rows. Order dates are relative
+to the day the database was created (the last 2 years), so period shortcuts such as
+`last-365d` always return data.
 
-### 4. Subir a API (Etapas 3 e 4)
+## API
 
-Execute a partir da **raiz do projeto** (não de dentro de `api/`):
+| Method | Route | Parameters |
+|---|---|---|
+| GET | `/` | health check |
+| GET | `/sales/summary` | `period` |
+| GET | `/sales/top-products` | `period`, `limit` (1–100, default 10) |
+| GET | `/sales/by-category` | `period` |
+| GET | `/sales/summary/fx` | `period`, `currency` (ISO code, default `USD`) |
+| GET | `/customers/top` | `period`, `limit` (1–100, default 10) |
+
+`period` accepts `last-Nd` (e.g. `last-30d`), `current-month`, `current-year` or an explicit
+range `YYYY-MM-DD:YYYY-MM-DD`. Default: `last-30d`.
 
 ```bash
-uvicorn api.main:app --reload
+curl "http://localhost:8000/sales/top-products?period=current-year&limit=5"
+curl "http://localhost:8000/sales/by-category?period=current-month"
+curl "http://localhost:8000/customers/top?period=last-90d"
+curl "http://localhost:8000/sales/summary/fx?period=last-30d&currency=USD"
 ```
 
-Abra **http://127.0.0.1:8000/docs** para a documentação interativa (Swagger),
-onde cada rota pode ser testada diretamente pelo navegador.
-
-## Exemplos de uso da API
-
-```bash
-# Health check
-curl http://127.0.0.1:8000/
-
-# Resumo de vendas do período (aceita: ultimos-Nd, mes-atual, ano-atual, AAAA-MM-DD:AAAA-MM-DD)
-curl "http://127.0.0.1:8000/vendas/resumo?periodo=ultimos-30d"
-
-# Top 5 produtos por faturamento
-curl "http://127.0.0.1:8000/vendas/top-produtos?periodo=ano-atual&limite=5"
-
-# Vendas por categoria, com ranking
-curl "http://127.0.0.1:8000/vendas/por-categoria?periodo=mes-atual"
-
-# Top 10 clientes por faturamento
-curl "http://127.0.0.1:8000/clientes/top?periodo=2025-01-01:2025-12-31"
-
-# Resumo de vendas convertido para dolar (integracao com API externa de cambio)
-curl "http://127.0.0.1:8000/vendas/resumo/cambio?periodo=ultimos-30d&moeda=USD"
-```
-
-**Resposta esperada de `/vendas/resumo/cambio`** (valores variam com o banco
-e a cotação do momento):
+Example `/sales/summary/fx` response (values depend on the period and on the live rate):
 
 ```json
 {
-  "periodo": { "inicio": "2026-07-29", "fim": "2026-08-28" },
-  "total_vendas": 120,
-  "faturamento_total_brl": 45230.5,
-  "faturamento_total_convertido": 8719.64,
-  "ticket_medio_brl": 376.92,
-  "ticket_medio_convertido": 72.66,
-  "total_itens": 310,
-  "cotacao": {
-    "moeda_origem": "USD",
-    "moeda_destino": "BRL",
-    "valor": 5.1872,
-    "de_cache": false,
-    "desatualizada": false
+  "period": { "start": "2026-11-01", "end": "2026-11-30" },
+  "total_orders": 136,
+  "total_revenue_brl": 436095.1,
+  "total_revenue_converted": 75915.24,
+  "avg_ticket_brl": 3206.58,
+  "avg_ticket_converted": 558.2,
+  "total_items": 996,
+  "fx_rate": {
+    "base_currency": "USD",
+    "quote_currency": "BRL",
+    "rate": 5.7445,
+    "from_cache": true,
+    "stale": false
   }
 }
 ```
 
-Referência completa das rotas, parâmetros e códigos de erro: `api/README.md`.
+Errors: **422** for an invalid `period`, `limit` or `currency` (validated before any query);
+**503** when the exchange-rate API fails and there is no cached rate; **500** with a clear
+message when `DATABASE_URL` is missing.
 
-## Referência rápida das rotas
+## Report CLI
 
-| Método | Rota                    | Parâmetros                             |
-|--------|--------------------------|------------------------------------------|
-| GET    | `/`                      | -                                        |
-| GET    | `/vendas/resumo`         | `periodo`                                |
-| GET    | `/vendas/top-produtos`   | `periodo`, `limite` (1-100, padrão 10)   |
-| GET    | `/vendas/por-categoria`  | `periodo`                                |
-| GET    | `/vendas/resumo/cambio`  | `periodo`, `moeda` (padrão `USD`)        |
-| GET    | `/clientes/top`          | `periodo`, `limite` (1-100, padrão 10)   |
-
-## Ingestão e conciliação de dados (Etapa 6)
-
-`sql/04` a `sql/07` implementam uma camada de ingestão: uma carga externa cai
-crua numa tabela de staging (`stg_vendas_pedidos`, sem regra de negócio
-aplicada) e uma stored function de conciliação (`fn_conciliar_staging`)
-decide o que fazer com cada linha -- criar cliente/produto novo, atualizar um
-pedido já existente, ou sinalizar erro -- usando as chaves naturais de
-negócio (`sku`, `cpf`, `numero_pedido`, `numero_linha`) para nunca duplicar.
-
-### Rodar (depois de `01` a `03` já estarem aplicados)
-
-No SQL Editor do Neon/Supabase, nesta ordem:
-
-```sql
--- 1) chaves naturais nas tabelas existentes
---    (colar o conteúdo de sql/04_chaves_naturais.sql)
-
--- 2) tabela de staging
---    (colar o conteúdo de sql/05_staging.sql)
-
--- 3) stored function de conciliação
---    (colar o conteúdo de sql/06_conciliacao.sql)
-
--- 4) carga de exemplo (3 pedidos: cliente/produto existentes, novos, e um
---    incompleto de propósito para testar o caminho de erro)
---    (colar o conteúdo de sql/07_staging_exemplo.sql)
-
--- 5) rodar a conciliação
-SELECT * FROM fn_conciliar_staging();
+```bash
+docker compose exec api sales-report --period current-year --format both --top 10
 ```
 
-**Resultado esperado da primeira chamada:**
-`inseridos = 2, atualizados = 0, ignorados = 0, erros = 1`
-(`PED-STG-0001` e `PED-STG-0002` inseridos; `PED-STG-0003` cai em erro por
-falta de nome do cliente -- confira com
-`SELECT numero_pedido, mensagem_erro FROM stg_vendas_pedidos WHERE status_processamento = 'erro';`).
+| Argument | Default | Description |
+|---|---|---|
+| `--period` | `last-30d` | Same values as the API |
+| `--format` | `both` | `csv`, `json` or `both` |
+| `--top` | `10` | Products in the ranking |
+| `--customer-id` | all | Restrict the customer report to one id |
+| `--output` | `data/reports` | Output folder (git-ignored) |
+| `--verbose` | off | DEBUG logs |
 
-### Teste 1 -- idempotência ao repetir a mesma carga
+It writes `sales_summary_*`, `top_products_*`, `customers_*`, `categories_*` and a consolidated
+`executive_summary_*.json`. Exit codes for schedulers: `0` success, `1`
+configuration/connection/query error, `2` invalid argument. Example cron entry:
 
-```sql
--- quantos pedidos/itens existem antes de repetir a carga
-SELECT COUNT(*) FROM vendas WHERE numero_pedido LIKE 'PED-STG-%';       -- 2
-SELECT COUNT(*) FROM itens_venda iv JOIN vendas v ON v.id = iv.venda_id
-WHERE v.numero_pedido LIKE 'PED-STG-%';                                  -- 3
-
--- recarrega a MESMA carga (colar sql/07_staging_exemplo.sql de novo)
--- e reconcilia de novo
-SELECT * FROM fn_conciliar_staging();
--- esperado: inseridos = 0, atualizados = 2, ignorados = 0, erros = 1
-
--- os totais em vendas/itens_venda NÃO devem ter mudado:
-SELECT COUNT(*) FROM vendas WHERE numero_pedido LIKE 'PED-STG-%';       -- continua 2
-SELECT COUNT(*) FROM itens_venda iv JOIN vendas v ON v.id = iv.venda_id
-WHERE v.numero_pedido LIKE 'PED-STG-%';                                  -- continua 3
+```cron
+0 6 * * * cd /path/to/sales-analytics-platform && docker compose exec -T api sales-report --period last-1d
 ```
 
-### Teste 2 -- chamar a conciliação sem recarregar staging
+## Ingestion and reconciliation
 
-```sql
-SELECT * FROM fn_conciliar_staging();
--- esperado: inseridos = 0, atualizados = 0, ignorados = 2, erros = 0
--- (PED-STG-0003 nao entra em nenhum dos 4 buckets aqui: ele ficou marcado
---  'erro' na tentativa anterior, entao nao esta mais 'pendente' e a funcao
---  nao volta a tentá-lo sozinha. Só é reprocessado quando uma carga NOVA
---  chega para aquele numero_pedido -- por isso "ignorados" conta só pedidos
---  que JA deram certo antes, nunca os que deram erro.)
+`sql/04` to `sql/07` implement an ingestion layer. An external load lands raw in a staging table
+(`stg_orders`, no business rules, no foreign keys). The function `fn_reconcile_staging()` then
+decides what to do with each order: create a new customer/product, update an existing order,
+or flag an error. It uses the natural keys (`sku`, `tax_id`, `order_number`, `line_number`)
+so nothing is ever duplicated. Each order runs in its own sub-transaction, so one bad order does
+not block the rest of the load.
+
+Try it against the running stack:
+
+```bash
+# load the sample (3 orders: existing customer/products, new ones, and one missing the customer name)
+docker compose exec db psql -U sales -d sales_analytics -f /sql/07_staging_sample.sql
+docker compose exec db psql -U sales -d sales_analytics -c "SELECT * FROM fn_reconcile_staging();"
+#  inserted | updated | skipped | errors  ->  2 | 0 | 0 | 1
+
+# same load again: nothing is duplicated
+docker compose exec db psql -U sales -d sales_analytics -f /sql/07_staging_sample.sql
+docker compose exec db psql -U sales -d sales_analytics -c "SELECT * FROM fn_reconcile_staging();"
+#  0 | 2 | 0 | 1
+
+# run again with nothing new in staging
+docker compose exec db psql -U sales -d sales_analytics -c "SELECT * FROM fn_reconcile_staging();"
+#  0 | 0 | 2 | 0
 ```
 
-Explicação conceitual completa (chave natural vs surrogada, staging/landing,
-upsert, idempotência, CDC simplificado com watermark): `docs/estudo-completo.docx`.
+The failed order keeps its reason in `stg_orders.error_message`
+(`new customer (tax_id 99988877766) without a name, requires manual review`). It is retried only
+when a new load for the same `order_number` arrives.
 
-## Documentação de estudo
+## Technical decisions
 
-`docs/estudo-completo.docx` documenta o projeto inteiro etapa a etapa: cada
-arquivo, cada bloco de código explicado em linguagem clara, os conceitos de
-SQL/PL-pgSQL, automação em Python, FastAPI/Pydantic e integração com API
-externa, e o fluxo completo dos dados (banco → stored functions → Python →
-FastAPI → API externa → JSON). É gerado por `docs/gerar_estudo.py` -- para
-regenerar após uma mudança no código, rode `python docs/gerar_estudo.py` a
-partir da pasta `docs/`.
+- **Business rules in the database.** Metrics are stored functions, so the CLI, the API and any
+  BI tool get the same numbers. Python never re-implements "what counts as revenue".
+- **Price snapshot on the order line.** `order_items.unit_price` is the price charged at sale
+  time, separate from the catalog price, so later price changes do not rewrite history.
+- **Natural keys + `ON CONFLICT DO UPDATE`** make the reconciliation idempotent. Surrogate ids
+  stay internal; external systems are matched by `order_number`, `sku` and `tax_id`.
+- **Per-order sub-transactions** (`BEGIN … EXCEPTION` in PL/pgSQL): a bad record is rolled back
+  and flagged, and the rest of the load goes through.
+- **Schema evolution by migration.** Natural keys are added by `04_natural_keys.sql` (add
+  nullable → backfill → `NOT NULL` + unique), the way you change a table that is already in use.
+- **Sync routes on purpose.** psycopg2 is blocking, so routes are plain `def` and FastAPI runs
+  them in its threadpool. `async def` would block the event loop.
+- **Validation before I/O.** `period`, `limit` and `currency` are validated by FastAPI
+  dependencies and return 422 before any database or external call.
+- **FX cache with stale fallback.** Rates are cached per process (5 min TTL, thread-safe).
+  If the external API fails, the last known rate is returned with `stale: true`. With no rate
+  at all the route answers 503, not 500.
+- **Composable SQL with `sql.Identifier`** instead of f-strings, even though function names are
+  internal constants.
+- **Deterministic seed** (`setseed`) so tests, benchmarks and screenshots are reproducible.
+- **Tests on a real PostgreSQL.** The suite creates throw-away databases on the same server,
+  applies the SQL scripts and checks API answers against independent SQL queries. The same
+  suite runs in Docker locally and against a Postgres service container in CI.
 
-## Documentação por camada
+## Known limitations
 
-- `sql/03_stored_procedures.sql` -- comentários e queries de teste de cada stored function.
-- `sql/06_conciliacao.sql` -- comentários da stored function de conciliação (ingestão/idempotência).
-- `scripts/README.md` -- todos os argumentos de CLI, agendamento (cron/Agendador de Tarefas) e códigos de saída.
-- `api/README.md` -- todas as rotas, exemplos de `curl` e referência de erros.
+- **No connection pool.** Each request opens a new PostgreSQL connection, which accounts for most
+  of the ~26–40 ms p50 latency. A `psycopg_pool` / `ThreadedConnectionPool` is the next step.
+- **Money as float in the API.** NUMERIC values are converted to float for JSON/pandas. That is
+  fine for reporting but not for accounting; exact amounts stay as NUMERIC in the database.
+- **Per-process FX cache.** With several API workers each keeps its own cache; a shared cache
+  (Redis) would be needed at scale.
+- **Failed staging orders are not retried automatically.** They are reprocessed only when a new
+  load for the same `order_number` arrives.
+- **CORS defaults to `*`** for local development. Set `CORS_ORIGINS` in any real deployment.
+
+## Project layout
+
+```
+sql/
+  01_schema.sql            tables and indexes
+  02_seed.sql              deterministic sample data
+  03_metric_functions.sql  the 4 metric stored functions
+  04_natural_keys.sql      sku / tax_id / order_number / line_number (migration)
+  05_staging.sql           landing table for external loads
+  06_reconciliation.sql    fn_reconcile_staging (idempotent upsert)
+  07_staging_sample.sql    sample load (manual)
+src/sales_analytics/
+  db.py                    connection + stored-function calls
+  metrics.py               stored functions -> DataFrames
+  period.py                period parsing (shared by CLI and API)
+  fx.py                    exchange rates: cache + stale fallback
+  reports.py               `sales-report` CLI
+  fx_demo.py               `fx-demo` CLI
+  api/                     FastAPI app, dependencies, schemas, routers
+tests/                     pytest suite
+benchmarks/measure.py      produces the numbers in "Results"
+docker/initdb.sh           applies sql/01..06 on the first database start
+```
+
+## Running without Docker
+
+With Python 3.12, [uv](https://docs.astral.sh/uv/) and the `db` service running:
+
+```bash
+cp .env.example .env          # points to localhost:5433
+uv sync
+uv run uvicorn sales_analytics.api.main:app --reload
+uv run sales-report --period last-30d
+uv run pytest
+```
+
+## Testing and CI
+
+`.github/workflows/ci.yml` runs `ruff check`, `ruff format --check` and `pytest` on Ubuntu
+against a `postgres:16-alpine` service container. Locally: `docker compose run --rm api pytest`.
+
+## License
+
+[MIT](LICENSE)
+
+## Contact
+
+Need a SQL Server migration or data pipeline? Reach out on LinkedIn or Upwork.
+
+- LinkedIn: https://www.linkedin.com/in/caique-milhomem-01476a196/
+- Upwork: https://www.upwork.com/freelancers/~01fa5e251e5513107d
