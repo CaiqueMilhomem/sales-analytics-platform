@@ -1,48 +1,48 @@
 -- =============================================================================
 -- 05_staging.sql
--- Tabela de staging (landing): recebe os dados crus de uma carga externa, uma
--- linha por item de pedido, sem nenhuma regra de negocio aplicada -- de
--- proposito, nao ha FOREIGN KEY para clientes/produtos/vendas aqui. Quem
--- decide o que fazer com cada linha (criar cliente/produto novo, atualizar
--- pedido existente, ou sinalizar erro) e a stored function de conciliacao
--- (06_conciliacao.sql), nao esta tabela.
+-- Staging (landing) table: receives the raw rows of an external load, one row
+-- per order line, with no business rule applied. On purpose there is no
+-- FOREIGN KEY to customers/products/orders here. Deciding what to do with each
+-- row (create a new customer/product, update an existing order, or flag an
+-- error) is the job of the reconciliation function (06_reconciliation.sql),
+-- not of this table.
 -- =============================================================================
 
-CREATE TABLE stg_vendas_pedidos (
-    id                    BIGSERIAL PRIMARY KEY,
+CREATE TABLE stg_orders (
+    id                 BIGSERIAL PRIMARY KEY,
 
-    -- identificacao do pedido/linha na origem (chaves naturais)
-    numero_pedido         VARCHAR(20)    NOT NULL,
-    numero_linha          INT            NOT NULL,
+    -- order/line identification at the source (natural keys)
+    order_number       VARCHAR(20)    NOT NULL,
+    line_number        INT            NOT NULL,
 
-    -- dados de cabecalho do pedido -- repetidos em cada linha do mesmo
-    -- pedido, como costuma vir de um extrato/CSV "achatado" de um sistema
-    -- externo (uma linha por item, sem tabelas separadas)
-    data_venda            TIMESTAMP      NOT NULL,
-    status                VARCHAR(20)    NOT NULL,
+    -- order header data, repeated on every line of the same order, as it
+    -- usually comes in a "flattened" extract/CSV from an external system
+    -- (one row per item, no separate tables)
+    order_date         TIMESTAMP      NOT NULL,
+    status             VARCHAR(20)    NOT NULL,
 
-    -- dados do cliente como vieram na origem -- podem estar incompletos;
-    -- so o CPF (a chave de busca) e exigido aqui
-    cliente_cpf           CHAR(11)       NOT NULL,
-    cliente_nome          VARCHAR(150),
-    cliente_email         VARCHAR(150),
-    cliente_cidade        VARCHAR(100),
-    cliente_estado        CHAR(2),
+    -- customer data as received from the source: may be incomplete; only the
+    -- tax id (the lookup key) is required here
+    customer_tax_id    CHAR(11)       NOT NULL,
+    customer_name      VARCHAR(150),
+    customer_email     VARCHAR(150),
+    customer_city      VARCHAR(100),
+    customer_state     CHAR(2),
 
-    -- dados do produto como vieram na origem -- mesma logica: so o SKU e exigido
-    produto_sku           VARCHAR(30)    NOT NULL,
-    produto_nome          VARCHAR(150),
-    produto_categoria     VARCHAR(80),
+    -- product data as received from the source: same idea, only the SKU is required
+    product_sku        VARCHAR(30)    NOT NULL,
+    product_name       VARCHAR(150),
+    product_category   VARCHAR(80),
 
-    quantidade            INTEGER        NOT NULL,
-    preco_unitario        NUMERIC(10, 2) NOT NULL,
+    quantity           INTEGER        NOT NULL,
+    unit_price         NUMERIC(10, 2) NOT NULL,
 
-    -- controle do processo de ingestao em si (metadado tecnico, nao dado de negocio)
-    carregado_em          TIMESTAMP      NOT NULL DEFAULT NOW(),
-    processado_em         TIMESTAMP,
-    status_processamento  VARCHAR(20)    NOT NULL DEFAULT 'pendente'
-                           CHECK (status_processamento IN ('pendente', 'processado', 'erro')),
-    mensagem_erro         TEXT
+    -- ingestion process control (technical metadata, not business data)
+    loaded_at          TIMESTAMP      NOT NULL DEFAULT NOW(),
+    processed_at       TIMESTAMP,
+    processing_status  VARCHAR(20)    NOT NULL DEFAULT 'pending'
+                       CHECK (processing_status IN ('pending', 'processed', 'error')),
+    error_message      TEXT
 );
 
-CREATE INDEX idx_stg_pedido_status ON stg_vendas_pedidos (numero_pedido, status_processamento);
+CREATE INDEX idx_stg_orders_order_status ON stg_orders (order_number, processing_status);
