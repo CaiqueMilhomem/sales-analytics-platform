@@ -1,8 +1,22 @@
+# Local environment (never commit real credentials)
 .env
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
-data/relatorios/
+dist/
+build/
+
+# Generated reports and benchmark output
+data/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
