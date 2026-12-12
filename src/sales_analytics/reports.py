@@ -35,9 +35,11 @@ def build_executive_summary(
     categories: pd.DataFrame,
 ) -> dict:
     """Consolidates the four reports into a single high-level summary."""
-    summary_row = summary.iloc[0].to_dict() if not summary.empty else {}
-    top_product = top_products.iloc[0].to_dict() if not top_products.empty else None
-    top_category = categories.iloc[0].to_dict() if not categories.empty else None
+    # to_dict(orient="records") keeps each column's dtype; iloc[0] would upcast the
+    # whole row to float (e.g. total_orders 1743 -> 1743.0 in the JSON).
+    summary_row = summary.to_dict(orient="records")[0] if not summary.empty else {}
+    top_product = top_products.to_dict(orient="records")[0] if not top_products.empty else None
+    top_category = categories.to_dict(orient="records")[0] if not categories.empty else None
 
     return {
         "period": {"start": period.start.isoformat(), "end": period.end.isoformat()},
