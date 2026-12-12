@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      # Local, throwaway development credentials (the database only exists in this container).
+      POSTGRES_USER: sales
+      POSTGRES_PASSWORD: sales
+      POSTGRES_DB: sales_analytics
+    ports:
+      # 5433 on the host so it does not clash with another local Postgres on 5432.
+      - "5433:5432"
+    volumes:
+      - ./sql:/sql:ro
+      # Applies sql/01..06 on the first start (empty volume). 07 is a manual sample load.
+      - ./docker/initdb.sh:/docker-entrypoint-initdb.d/initdb.sh:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sales -d sales_analytics"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: .
+    image: sales-analytics-platform:local
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://sales:sales@db:5432/sales_analytics
+    ports:
+      - "8000:8000"
+    volumes:
+      # Source mounted for development; reports land in ./data/reports (git-ignored).
+      - ./:/app
+
+volumes:
+  pgdata:
