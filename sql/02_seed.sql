@@ -4,7 +4,12 @@
 -- orders and their items (1 to 4 items per order). Run AFTER 01_schema.sql on
 -- an empty database: the generators below assume customer and product ids are
 -- sequential starting at 1 (nothing was inserted before).
+--
+-- setseed() makes random() deterministic, so every fresh database gets exactly
+-- the same rows (dates stay relative to the load date).
 -- =============================================================================
+
+SELECT setseed(0.42);
 
 -- -----------------------------------------------------------------------------
 -- CUSTOMERS (300 rows)
@@ -101,6 +106,10 @@ FROM generate_series(1, 4000);
 -- ORDER_ITEMS (1 to 4 items per order, product_id between 1 and 40)
 -- LATERAL generates a random number of items per order; the stored price is
 -- copied from the catalog at seed time (it is the "price on the order").
+-- The `+ 0 * o.id` correlates the subquery with each order: without a reference
+-- to the outer row, PostgreSQL evaluates the LATERAL subquery (and the
+-- generate_series arguments) only once, and every order would get the exact same
+-- items.
 -- -----------------------------------------------------------------------------
 INSERT INTO order_items (order_id, product_id, quantity, unit_price)
 SELECT
@@ -113,7 +122,7 @@ CROSS JOIN LATERAL (
     SELECT
         1 + floor(random() * 40)::int AS product_id,
         1 + floor(random() * 5)::int  AS quantity
-    FROM generate_series(1, 1 + floor(random() * 4)::int)
+    FROM generate_series(1, 1 + floor(random() * 4)::int + 0 * o.id)
 ) item
 JOIN products prod ON prod.id = item.product_id;
 
