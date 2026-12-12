@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Ruff lint
+        run: uvx ruff check .
+      - name: Ruff format
+        run: uvx ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sales
+          POSTGRES_PASSWORD: sales
+          POSTGRES_DB: sales_analytics
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sales -d sales_analytics"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      # Tests create their own databases on this server and apply sql/01..06 themselves.
+      DATABASE_URL: postgresql://sales:sales@localhost:5432/sales_analytics
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Run tests
+        run: uv run pytest
